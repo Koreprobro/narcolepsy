@@ -1,0 +1,83 @@
+#!/usr/bin/env bash
+# narcolepsyctl — terminal client for the narcolepsy plugin's wave control socket.
+# The plugin (opencode server process) owns the GPU wave machine; this script only
+# speaks newline-JSON over the unix socket (DESIGN.md §Waves). `wave` blocks until
+# the whole run (incl. chat model reload) finishes.
+#
+# usage:
+#   narcolepsyctl status
+#   narcolepsyctl add '<shell command line>' [--cwd DIR] [--cards N] [--label NAME] [--set KEY=VAL ...]
+#   narcolepsyctl list
+#   narcolepsyctl clear
+#   narcolepsyctl wave            # run the queue, block, print verdicts
+#   narcolepsyctl interrupt       # SIGKILL running wave jobs
+#
+# A job is literally a /bin/sh command line (quote it). It runs in --cwd (default: the directory
+# narcolepsyctl was invoked from); the scheduler binds the device env (CUDA_VISIBLE_DEVICES or analog)
+# to the card indices it granted; stdout/stderr merge into the narcolepsy log prefixed `wave#<id> <label>`.
+set -eu
+
+sock="${NARCOLEPSY_SOCK:-$HOME/.local/share/opencode/narcolepsy/narcolepsy.sock}"
+
+cmd="${1:-status}"
+[ $# -gt 0 ] && shift || true
+
+command=""
+cards=1
+label=""
+cwd="$PWD"
+force=0
+sets=()
+
+if [ "$cmd" = "add" ] && [ $# -gt 0 ] && [ "${1#--}" = "$1" ]; then
+  command="$1"; shift
+fi
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --command) command="$2"; shift 2 ;;
+    --cards)   cards="$2"; shift 2 ;;
+    --label)   label="$2"; shift 2 ;;
+    --cwd)     cwd="$2"; shift 2 ;;
+    --set)     sets+=("$2"); shift 2 ;;
+    --force)   force=1; shift ;;
+    *) echo "narcolepsyctl: unknown argument: $1" >&2; exit 2 ;;
+  esac
+done
+
+env_json="{}"
+if [ ${#sets[@]} -gt 0 ]; then
+  env_json=$(printf '%s\n' "${sets[@]}" | jq -Rs 'split("\n") | map(select(length>0) | . as $kv | {key: ($kv | split("=") | .[0]), value: ($kv | sub("^[^=]*="; ""))}) | from_entries')
+fi
+
+# human-friendly subcommands on the CLI, canonical verb_noun ops on the wire (P2.16);
+# canonical names pass through unchanged, the server also still accepts the old short names.
+case "$cmd" in
+  status) op=wave_status ;;    list) op=job_list ;;      add) op=job_add ;;
+  clear) op=job_clear ;;       wave) op=wave_launch ;;   interrupt) op=wave_abort ;;
+  *) op="$cmd" ;;
+esac
+
+req=$(jq -cn --arg op "$op" --arg command "$command" --argjson cards "$cards" \
+        --arg label "$label" --arg cwd "$cwd" --argjson env "$env_json" --argjson force "$([ "$force" = 1 ] && echo true || echo false)" \
+        '{op:$op}
+         + (if $command != "" then {command:$command} else {} end)
+         + (if $label != "" then {label:$label} else {} end)
+         + (if $op == "job_add" then {cwd:$cwd, cards:$cards} else {} end)
+         + (if $env != {} then {env:$env} else {} end)
+         + (if $force then {force:true} else {} end)')
+
+if [ ! -S "$sock" ]; then
+  echo "narcolepsyctl: socket not found: $sock (is OpenCode running with the narcolepsy plugin?)" >&2
+  exit 1
+fi
+
+# one request per connection; the server answers and closes (FIN), plain nc exits on network EOF.
+# NO -N/-q: -N would full-close the socket on stdin EOF and lose delayed replies (`wave` answers
+# after the whole run), -q waits out its timeout even after EOF. -w bounds a wedged plugin.
+resp=$(printf '%s\n' "$req" | nc -U -w 86400 "$sock" | head -1) || true
+if [ -z "$resp" ]; then
+  echo "narcolepsyctl: no response (plugin reload mid-wave?)" >&2
+  exit 1
+fi
+
+printf '%s\n' "$resp" | jq .
