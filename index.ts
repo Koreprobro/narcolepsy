@@ -31,7 +31,7 @@ import { spawn as cpSpawn } from "node:child_process";
  */
 
 // ===================== src/10-config.ts =====================
-const VERSION = "0.13.0";
+const VERSION = "0.13.2";
 
 // ---------- config ----------
 // ONE source: the `plugins` entry of opencode.jsonc — { package: "./plugin/narcolepsy", options: { ... } }
@@ -317,6 +317,11 @@ type Sess = { slot?: number; depths0?: Record<number, number> };
 
 const sessOf = new Map<string, Sess>();
 let holder: string | null = null; // the session that owns the single slot per this plugin instance (null = unknown/parked): the swap-out and exit-save target
+// An aux request (title/generate/compaction summary) ran in the single slot since the last primary claim.
+// Aux kinds never claim the holder, but their request replaces the slot's content — a shallow /slots
+// read afterwards says nothing about the holder's transcript. Set on any kind != "primary" request,
+// cleared by the next primary claim (that claim is the fresh observation point).
+let slotChurnedByAux = false;
 const lastModel = new Map<string, Model>();
 // Subagent sessions are kind="primary" too (there is no "subagent" request kind). Since v0.13
 // they are MANAGED like chats (single slot: an unmanaged child would cost the chat a re-prefill
@@ -508,6 +513,7 @@ async function capture(sid: string, reason: string): Promise<void> {
   if (m && n === m.nSaved && n > 0 && fs.existsSync(path.join(CFG.dumpDir, m.file))) return; // fresh (depth 0 is never "fresh": an empty dump protects nothing)
   if (m && n === 0) return; // slot wiped (llama restarted?) — keep the deeper dump, the request path restores it
   if (m && n < m.nSaved) {
+    if (slotChurnedByAux) return; // an aux request churned the slot since the last primary claim: the shallow read is not our transcript — keep the dump, the claim path sorts it out
     if (m.nSaved - n >= CFG.shrinkDrop) manifest.drop(sid, "context shrank (compaction?)"); // retire; rebuild at the new depth right now
     else return; // small deficit: transient foreign/partial content — do not poison the dump
   }
@@ -541,11 +547,14 @@ async function onModelRequest(input: unknown): Promise<void> {
       const kind = String(req?.kind ?? "primary");
       log("debug", "model.request seen", { kind, session: short(sid), holder: holder ? short(holder) : null });
       if (kind !== "primary") {
-        // compaction rewrites OUR session's transcript: retire the dump now (the summary request
-        // itself ran through the slot; the next primary turn re-prefills the compacted transcript
-        // anyway). Other aux kinds (title/generate) also land in the single slot, but the claim
-        // path below heals the holder afterwards (depth check + restore), so they need no
-        // bookkeeping here.
+        // Every aux request lands in the single slot and replaces its content, while the holder
+        // stays who it is: remember the churn so the holder's next shallow /slots read is not
+        // misread as "our transcript shrank".
+        slotChurnedByAux = true;
+        // compaction retires the dump now — BUT since v2.4.3 this hook fires at the PRECOMPUTED
+        // summary's assembly, while the summary is SWAPPED IN much later (mid-turn, no hook): the
+        // turns between the drop and the swap-in rebuild a deeper dump that the swap-in silently
+        // invalidates — the claim path self-heals that (era-shrink detection, live 2026-12-16).
         if (kind === "compaction") {
           compacting.add(sid);
           manifest.drop(sid, "compaction");
@@ -583,16 +592,29 @@ async function onModelRequest(input: unknown): Promise<void> {
         st.depths0 = depthVec(infos2);
       }
       const m = manifest.sessions.get(sid); // swapOut/claim bookkeeping may have dropped it
+      const churned = slotChurnedByAux;
       if (m && m.nSaved > 0 && m.modelID === model.modelID) {
         if (slot.is_processing) {
           // someone is still generating in the slot (our save above was server-deferred; the
           // generation ending made the slot theirs-to-keep momentarily): route natively this turn
           log("debug", "slot busy; restore skipped, routing natively", { session: short(sid), slot: nPrompt(slot), dump: m.nSaved });
         } else if (nPrompt(slot) < m.nSaved) {
-          await restoreInto(sid, "claim", model, slot.id); // empty (restart/wave) or foreign/shallower content: put our KV back
+          if (holder === sid && nPrompt(slot) > 0 && !churned) {
+            // Era switch: the slot holds THIS session's own fresher-but-shallower content, so
+            // OpenCode rewrote the transcript under us (background-compaction swap-in mid-turn —
+            // live 2026-12-16: a 130517-token dump chased a 38k post-swap conversation for 45 min;
+            // also undo/revert/`/clear`). A dump deeper than our own last generation cannot be a
+            // prefix of the new prompt: retire it and skip the restore — restoring wipes the warm
+            // slot, the server LCP-cuts it to the mismatch point, and every step pays a FULL
+            // re-prefill (the restore itself is fast; the destruction is what hurts).
+            manifest.drop(sid, "context shrank (compaction swap-in?)");
+          } else {
+            await restoreInto(sid, "claim", model, slot.id); // empty (restart/wave), foreign, or aux-shallowed slot: put our KV back
+          }
         } // else the slot is warm with our dump depth: nothing to do
       }
       holder = sid;
+      slotChurnedByAux = false; // this claim is the fresh observation point: everything before it is water under the bridge
     });
   } catch (e) {
     log("warn", "model.request hook error", { error: String(e) });
@@ -644,7 +666,7 @@ function startEventLoop(ctx: { event: { subscribe: (o?: { types?: string[] }) =>
   void (async () => {
     try {
       // v2.4.3 subscribe takes { types: [...] } — a `type` key is silently ignored and yields the full stream.
-      for await (const ev of ctx.event.subscribe({ types: ["session.deleted", "session.execution.interrupted", "session.execution.failed", "session.status"] })) {
+      for await (const ev of ctx.event.subscribe({ types: ["session.deleted", "session.execution.interrupted", "session.execution.failed", "session.status", "session.compaction.ended"] })) {
         if (stopped) break;
         const type = ev?.type;
         const sid = String((ev as { data?: { sessionID?: string } })?.data?.sessionID ?? "");
@@ -653,6 +675,21 @@ function startEventLoop(ctx: { event: { subscribe: (o?: { types?: string[] }) =>
           const status = String((ev as { data?: { status?: { type?: string } } })?.data?.status?.type ?? "");
           if (status === "busy" || status === "retry") busySessions.add(sid);
           else if (status === "idle") busySessions.delete(sid);
+          continue;
+        }
+        if (type === "session.compaction.ended") {
+          // THE durable anchor for "the transcript was rewritten right now": v2.4.3 publishes this
+          // in publish() — when the summary LANDS, including the background swap-in mid-turn that
+          // the compaction request-hook never shows (hook = precompute assembly, live 2026-12-16).
+          // The dump is stale by definition: retire it, rebuild at the new depth on the next park
+          // trigger. Runs before the busy-clear: this event lands mid-turn, the execution is busy.
+          try {
+            await serialize(async () => {
+              manifest.drop(sid, "compaction ended");
+            });
+          } catch (e) {
+            log("warn", "event session.compaction.ended handling failed", { error: String(e) });
+          }
           continue;
         }
         busySessions.delete(sid); // a finished/interrupted/deleted turn is not busy (idle may have been missed)
