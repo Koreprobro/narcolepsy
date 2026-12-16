@@ -46,10 +46,9 @@ Waves also run without KV (a box with an external LLM): a pure AI-driven GPU job
   (`/slots`, `/props`, `/models/load`, `/models/unload`), launched with:
   - `--slot-save-path DIR` — hard requirement for KV parking: the server itself writes and reads the
     dumps. The plugin's `dumpDir` must equal `DIR` (a config-side policy; the server exposes it nowhere).
-  - `--parallel N`, N ≥ 2 — the slot router. With a single slot waves still work, but every second
-    chat session starts cold.
-  - `--kv-unified` — required for one large shared context: otherwise `n_ctx` is statically split
-    across slots and a big session does not fit next to the others.
+  - `--parallel 1` — single-slot regime: the whole static `n_ctx` belongs to the chat, and the
+    plugin swaps the slot's owner deterministically (save the current holder, restore the
+    requester) when another session takes its turn.
 - Linux (for the wave control socket).
 
 ## Configuration

@@ -24,13 +24,14 @@ import { spawn as cpSpawn } from "node:child_process";
  * nothing is saved while the chat is busy, nothing is restored into a slot another session may
  * write to.
  *
- * Requires llama-server with --slot-save-path == dumpDir, --parallel >= 2, and --kv-unified for
- * a large shared context. No security: the admin API and the unix socket assume a local trusted
- * machine.
+ * Requires llama-server with --slot-save-path == dumpDir and --parallel 1 (single-slot regime:
+ * the chat's window is the static cache, the plugin performs deterministic ownership swaps;
+ * since v0.13 the multi-slot attribution regime is retired). No security: the admin API and the
+ * unix socket assume a local trusted machine.
  */
 
 // ===================== src/10-config.ts =====================
-const VERSION = "0.12.0";
+const VERSION = "0.13.0";
 
 // ---------- config ----------
 // ONE source: the `plugins` entry of opencode.jsonc — { package: "./plugin/narcolepsy", options: { ... } }
@@ -308,20 +309,19 @@ let CFG: Cfg = loadConfig(undefined);
 let manifest: Manifest = new Manifest("");
 let slots: Slots = new Slots("");
 
-// Per-session slot attribution. The router never names the slot it picked, so we learn it:
-// depths0 is the depth vector captured at model.request time; the slot that GREW by idle is ours.
-// strike = a depth mismatch was already answered with a restore; a second mismatch is real
-// compaction (retire the dump) — this way a slot taken over by eviction costs one 2 s restore
-// instead of a multi-minute re-prefill, while genuine compaction still retires within one turn.
-type Sess = { slot?: number; depths0?: Record<number, number>; tasks0?: Record<number, number>; strike?: boolean };
+// Per-session bookkeeping (v0.13 single-slot regime): depths0 is set by the first served
+// model.request and marks the session MANAGED (the idle/wave/exit guards refuse to blind-save a
+// session the plugin never saw); slot is its last known slot (0 in single-slot, kept for the
+// logs). v0.12's attribution fields (tasks0, strike) died with the multi-slot regime.
+type Sess = { slot?: number; depths0?: Record<number, number> };
 
 const sessOf = new Map<string, Sess>();
-let holder: string | null = null; // last primary session narcolepsy served (the exit-save target)
+let holder: string | null = null; // the session that owns the single slot per this plugin instance (null = unknown/parked): the swap-out and exit-save target
 const lastModel = new Map<string, Model>();
-// Subagent sessions are kind="primary" too (there is no "subagent" request kind), and their ~10k
-// shared system+tools prefix makes them LCP-hijack and depth-collide with real chats. The
-// discriminator is parentID; resolved once per session via ctx.session.get, cached.
-// Unknown => treat as chat.
+// Subagent sessions are kind="primary" too (there is no "subagent" request kind). Since v0.13
+// they are MANAGED like chats (single slot: an unmanaged child would cost the chat a re-prefill
+// every turn); the discriminator is parentID, resolved once per session via ctx.session.get,
+// cached. Unknown => treat as chat. Now used only by the wave guard (a child cannot launch waves).
 let ctxRef: PluginCtx | null = null;
 const childCache = new Map<string, boolean>();
 async function isChild(sid: string): Promise<boolean> {
@@ -358,60 +358,60 @@ const depthVec = (infos: SlotInfo[]): Record<number, number> => {
   return v;
 };
 
-const taskVec = (infos: SlotInfo[]): Record<number, number> => {
-  const v: Record<number, number> = {};
-  for (const s of infos) v[s.id] = nTask(s);
-  return v;
-};
-
 // ===================== src/60-kvcore.ts =====================
-// Attribute the session's slot. The router never names its choice; evidence tiers, strongest first:
-//  1. TASK EVIDENCE: id_task advanced since our last request entry => OUR request ran there.
-//     Deterministic; deepest claim wins ties; slots attributed to other sessions excluded.
-//  2. sticky: the attributed slot is non-empty and still >= dump depth (idle warm slot).
-//  3. grown-delta >= floor: the slot that grew since our last read (covers routers without id_task).
-//  4. shallow task evidence (advanced but < floor): compaction-era slot — returned so the
-//     caller's shrinkDrop/strike logic can engage.
-// floor = the session's dump depth (0 = no dump). A bare depth match is never trusted.
-function learnSlot(infos: SlotInfo[] | null, sid: string, st: Sess, floor: number): SlotInfo | null {
-  if (!infos) return st.slot !== undefined ? null : null;
-  const mine = (s: SlotInfo): boolean => {
-    for (const [os, ost] of sessOf) if (os !== sid && ost.slot === s.id) return false;
-    return true;
-  };
-  const deepest = (arr: SlotInfo[]): SlotInfo | undefined => arr.sort((x, y) => nPrompt(y) - nPrompt(x))[0];
-  const advanced = (s: SlotInfo): boolean => !s.is_processing && nTask(s) > (st.tasks0?.[s.id] ?? -1);
-  if (st.tasks0) {
-    const deep = deepest(infos.filter((s) => advanced(s) && nPrompt(s) >= floor && nPrompt(s) > 0 && mine(s)));
-    if (deep) return deep;
-  }
-  const a = st.slot !== undefined ? infos.find((s) => s.id === st.slot) : undefined;
-  // sticky only while non-empty AND holding >= dump depth: an empty attributed slot must not pin us
-  if (a && !a.is_processing && nPrompt(a) > 0 && nPrompt(a) >= floor) return a;
-  if (st.depths0) {
-    const grown = deepest(infos.filter((s) => !s.is_processing && nPrompt(s) > (st.depths0?.[s.id] ?? 0) && nPrompt(s) >= floor && nPrompt(s) > 0 && mine(s)));
-    if (grown) return grown; // NEVER claim a slot shallower than the dump: under multi-session load a shallow grown slot is usually someone else's traffic
-  }
-  if (st.tasks0) {
-    const shallow = deepest(infos.filter((s) => advanced(s) && nPrompt(s) > 0 && mine(s))); // < floor: compaction-era candidate
-    if (shallow) return shallow;
-  }
-  return a ?? null;
-}
+// ---------- KV core: single-slot regime (--parallel 1), deterministic ownership swap ----------
+// The server has exactly ONE slot (id 0) and the router always routes there: answer correctness is
+// the server's LCP cut, narcolepsy only optimizes it. The slot belongs to the session the plugin
+// last handed it to (`holder`) — no attribution guessing. When another session requests: the
+// current holder's KV is snapshotted first (the server DEFERS a save on a busy slot to the
+// generation boundary, so the awaited snapshot captures the exact tail — P1, live-verified
+// 2026-12-13), then the requester's dump is restored (restore-into-dirty is overwrite-safe, and
+// without kv-unified it lands persistently). ALL llamacpp sessions are managed here, subagents
+// included: there is no free slot to ride, and an unmanaged child would cost the chat a full
+// re-prefill every turn. Cross-process races (two OpenCode servers on one llama) degrade to the
+// same shape as before: the LCP keeps answers correct; a raced-away tail costs one delta re-prefill.
 
-// Restore target: a truly EMPTY non-processing slot (never one another session is attributed to,
-// never a busy one), lowest id first; fall back to our own attributed slot (overwrite semantics).
-function pickRestoreTarget(infos: SlotInfo[] | null, sid: string, st: Sess): number | null {
-  if (!infos) return null;
-  const taken = new Set<number>();
-  for (const [os, ost] of sessOf) if (os !== sid && ost.slot !== undefined) taken.add(ost.slot);
-  const free = infos.filter((s) => !s.is_processing && nPrompt(s) === 0);
-  const pool = free.filter((s) => !taken.has(s.id));
-  if (pool.length) return pool.sort((x, y) => x.id - y.id)[0].id;
-  if (free.length) return free.sort((x, y) => x.id - y.id)[0].id;
-  const a = st.slot !== undefined ? infos.find((s) => s.id === st.slot) : undefined;
-  if (a && !a.is_processing) return a.id;
-  return null;
+// single-slot: the lowest id the router reports (id 0 when present). Empty list = child process
+// still spawning.
+const slot0 = (infos: SlotInfo[]): SlotInfo | null => (infos.length ? infos.reduce((a, s) => (s.id < a.id ? s : a)) : null);
+
+const sleepMs = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
+
+// Router autoload wait (llama restart / cold preset start): while the child spawns, /slots has
+// nothing. If the hook returned early here, OpenCode's completion POST would itself trigger the
+// autoload and pay a FULL re-prefill despite a good dump — so we wait the load out (budget = the
+// wave load budget; the hook is awaited by OpenCode and has no client timeout) and restore the
+// slot warm before the POST flies. True = router reported the preset loaded.
+async function waitLoaded(modelID: string): Promise<boolean> {
+  // KICK, then poll. Autoload is triggered by a completion POST — which is exactly what waits on
+  // this hook, so passively polling /models would wait forever (live lesson, first restart test:
+  // the budget burned whole with the child never spawning). The kick is the router's explicit
+  // load endpoint (same call waves use for reload) retried every 15 s: right after a restart the
+  // router itself may still be down and the kick is lost.
+  const until = Date.now() + CFG.waveLoadTimeoutMs;
+  let nextKick = 0;
+  while (Date.now() < until) {
+    if (Date.now() >= nextKick) {
+      nextKick = Date.now() + 15_000;
+      await fetch(`${CFG.serverUrl}/models/load`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ model: modelID }),
+        signal: AbortSignal.timeout(30_000),
+      }).catch(() => null);
+    }
+    try {
+      const res = await fetch(`${CFG.serverUrl}/models`, { signal: AbortSignal.timeout(CFG.listTimeoutMs) });
+      if (res.ok) {
+        const j = (await res.json()) as { data?: Array<{ id?: string; status?: { value?: string } }> };
+        if ((j?.data ?? []).some((m) => m?.id === modelID && m?.status?.value === "loaded")) return true;
+      }
+    } catch {
+      // server down or still starting: keep polling
+    }
+    await sleepMs(2000);
+  }
+  return false;
 }
 
 // snapshot `slot`'s current content for sid (soft). Atomic + depth-honest: llama writes
@@ -443,17 +443,17 @@ async function snapshot(sid: string, reason: string, model: Model, slot: number)
     });
     manifest.persist();
     const st = sessOf.get(sid);
-    if (st) {
-      st.slot = slot;
-      st.strike = false;
-    }
+    if (st) st.slot = slot;
     log("info", "saved", { why: reason, session: short(sid), slot, tokens: res.n, ms: round(res.ms), file });
   } catch (e) {
     log("warn", "save failed", { why: reason, session: short(sid), slot, error: String(e) });
   }
 }
 
-// restore sid's dump into `slot` (soft); a 400 means the dump missed => drop it
+// restore sid's dump into `slot` (soft). A 400 means the dump missed => drop it; but a 400 about
+// the MODEL (not loaded / unknown) must NOT destroy a good dump — the chat loads the model and we
+// retry next turn. Single-slot: `serialize` + one slot leaves no target race, so a real miss
+// drops immediately (v0.12's strike tiering belonged to multi-slot attribution).
 async function restoreInto(sid: string, reason: string, model: Model, slot: number): Promise<boolean> {
   const m = manifest.sessions.get(sid);
   if (!m) return false;
@@ -469,21 +469,50 @@ async function restoreInto(sid: string, reason: string, model: Model, slot: numb
     if (st) st.slot = slot;
     return true;
   } catch (e) {
-    // Drop the dump only when the file itself is gone; a 400 about the model (not loaded /
-    // unknown) must NOT destroy a good dump — the chat loads the model and we retry next turn.
-    // In multi-slot mode a 400 is usually a RACE (the target got picked up between pick and
-    // POST): strike first, drop only on the second consecutive miss.
-    if (e instanceof SlotError && e.status === 400 && !/model/i.test(e.message)) {
-      const st = sessOf.get(sid);
-      if (st && !st.strike) {
-        st.strike = true;
-        log("warn", "restore miss — first strike, dump kept (target race?)", { session: short(sid), slot });
-      } else {
-        manifest.drop(sid, "restore miss");
-      }
-    } else log("warn", "restore failed", { why: reason, session: short(sid), slot, error: String(e) });
+    if (e instanceof SlotError && e.status === 400 && !/model/i.test(e.message)) manifest.drop(sid, "restore miss");
+    else log("warn", "restore failed", { why: reason, session: short(sid), slot, error: String(e) });
     return false;
   }
+}
+
+// Park the current holder's KV before `nextSid` claims the slot. Soft and idempotent: an
+// already-parked or empty slot costs nothing; a holder mid-compaction is skipped (its transcript
+// is being rewritten, its dump is already retired — capturing now would only save summary KV).
+async function swapOut(slot: SlotInfo, model: Model, nextSid: string): Promise<void> {
+  const o = holder;
+  if (!o || o === nextSid || compacting.has(o)) return;
+  const mO = lastModel.get(o);
+  if (!mO || mO.modelID !== model.modelID) return; // slot content belongs to a different model
+  const dump = manifest.sessions.get(o);
+  const n = nPrompt(slot);
+  if (n === 0) return; // empty slot: keep the deeper dump on disk
+  if (dump && dump.nSaved > 0 && n === dump.nSaved && fs.existsSync(path.join(CFG.dumpDir, dump.file))) return; // already parked
+  await snapshot(o, "swap", mO, slot.id); // busy slot: the server defers the save to the generation boundary
+}
+
+// Capture slot 0 into sid's dump unless already parked. Only the holder's content can live in the
+// slot, so a non-holder is a no-op (its KV went to disk at the swap). Shared by every "park now"
+// trigger: idle, interrupt/fail, wave pre-park, plugin exit.
+async function capture(sid: string, reason: string): Promise<void> {
+  if (!holder || holder !== sid || compacting.has(sid)) return;
+  const st = sessOf.get(sid);
+  if (!st?.depths0) return; // never served by us: nothing attributable
+  const model = lastModel.get(sid);
+  if (!model) return;
+  const infos = await slots.list(model.modelID);
+  if (!infos) return;
+  const slot = slot0(infos);
+  if (!slot || slot.is_processing) return; // still generating; next idle/swap will catch it
+  const m = manifest.sessions.get(sid);
+  const n = nPrompt(slot);
+  if (m && n === m.nSaved && n > 0 && fs.existsSync(path.join(CFG.dumpDir, m.file))) return; // fresh (depth 0 is never "fresh": an empty dump protects nothing)
+  if (m && n === 0) return; // slot wiped (llama restarted?) — keep the deeper dump, the request path restores it
+  if (m && n < m.nSaved) {
+    if (m.nSaved - n >= CFG.shrinkDrop) manifest.drop(sid, "context shrank (compaction?)"); // retire; rebuild at the new depth right now
+    else return; // small deficit: transient foreign/partial content — do not poison the dump
+  }
+  st.slot = slot.id;
+  await snapshot(sid, reason, model, slot.id);
 }
 
 async function onModelRequest(input: unknown): Promise<void> {
@@ -512,62 +541,58 @@ async function onModelRequest(input: unknown): Promise<void> {
       const kind = String(req?.kind ?? "primary");
       log("debug", "model.request seen", { kind, session: short(sid), holder: holder ? short(holder) : null });
       if (kind !== "primary") {
-        // subagent/title/generate land in their own slots (LCP scan skips empty slots, so a newcomer
-        // never truncates the chat's tail); only compaction rewrites OUR session's content: its
-        // transcript is gone, so retire the dump now and relearn the slot at the new depth on idle.
+        // compaction rewrites OUR session's transcript: retire the dump now (the summary request
+        // itself ran through the slot; the next primary turn re-prefills the compacted transcript
+        // anyway). Other aux kinds (title/generate) also land in the single slot, but the claim
+        // path below heals the holder afterwards (depth check + restore), so they need no
+        // bookkeeping here.
         if (kind === "compaction") {
           compacting.add(sid);
           manifest.drop(sid, "compaction");
         }
         return; // aux kinds need no /slots read at all
       }
-      if (await isChild(sid)) {
-        log("debug", "subagent ignored", { session: short(sid) });
-        return; // subagents ride free slots natively (LCP gives them what the chat leaves); no dumps for them
-      }
-      const infos = await slots.list(model.modelID);
-      let st = sessOf.get(sid);
-      if (!st) sessOf.set(sid, (st = {}));
-      if (!infos) {
-        log("debug", "slots unavailable; retrying next request", { session: short(sid) });
-        return; // model-load window: never warn/degrade or wipe depths0 on a failed list
-      }
-      const m = manifest.sessions.get(sid);
-      if (m && m.modelID !== model.modelID) manifest.drop(sid, "model changed");
-      // learn on the PREVIOUS entry's evidence vectors, THEN snapshot the current ones —
-      // snapshotting first would kill the grown/task evidence for this very request
-      const cur = learnSlot(infos, sid, st!, m && m.modelID === model.modelID ? m.nSaved : 0);
-      if (cur) st!.slot = cur.id;
-      st!.depths0 = depthVec(infos);
-      st!.tasks0 = taskVec(infos);
-      compacting.delete(sid); // its post-compaction era begins with this primary request
-      holder = sid;
-
-      if (!m || m.nSaved === 0 || m.modelID !== model.modelID) return; // nothing to protect (nSaved=0: zero dump is not protection; idle rebuilds it)
-      const n = nPrompt(cur);
-      if (cur && n >= m.nSaved) {
-        st!.strike = false;
-        return; // attributed slot still warm with us
-      }
-      if (n > 0 && m.nSaved - n >= CFG.shrinkDrop) {
-        // Structural compaction detection: a NON-EMPTY slot far shallower than the dump is
-        // ambiguous — it also matches a llama-side purge. The cheap bet: restore once into a
-        // free slot (strike), retire the dump only on the second mismatch — re-prefill is the
-        // expensive failure this protects against.
-        if (!st!.strike) {
-          st!.strike = true;
-          log("info", "slot far behind dump — restoring once before retiring (strike)", { session: short(sid), slot: n, dump: m.nSaved });
-        } else {
-          manifest.drop(sid, "context shrank (compaction?)");
-          return; // native prefill of the new short prompt; the next save rebuilds the dump
+      let infos = await slots.list(model.modelID);
+      let slot = infos ? slot0(infos) : null;
+      if (!slot) {
+        // cold router (llama just restarted, preset spawning): wait the autoload out so THIS
+        // request restores from its dump instead of paying a full re-prefill (delayed-self-restart
+        // etiquette). Never warn/degrade on a failed or empty list.
+        log("info", "cold router; waiting for model load", { session: short(sid), model: modelID });
+        if (await waitLoaded(modelID)) {
+          infos = await slots.list(model.modelID);
+          slot = infos ? slot0(infos) : null;
+        }
+        if (!slot) {
+          log("debug", "slots unavailable; retrying next request", { session: short(sid) });
+          return;
         }
       }
-      const target = pickRestoreTarget(infos, sid, st!);
-      if (target === null) {
-        log("warn", "no restore target slot; degrading to native routing", { session: short(sid), dump: m.nSaved });
-        return;
+      let st = sessOf.get(sid);
+      if (!st) sessOf.set(sid, (st = {}));
+      const prior = manifest.sessions.get(sid);
+      if (prior && prior.modelID !== model.modelID) manifest.drop(sid, "model changed");
+      st.depths0 = depthVec(infos ?? []); // marks the session managed (idle/wave/exit guards)
+      compacting.delete(sid); // its post-compaction era begins with this primary request
+      // claim the slot: park the previous holder first, then re-read the post-swap truth
+      if (holder && holder !== sid) {
+        await swapOut(slot, model, sid);
+        const infos2 = await slots.list(model.modelID);
+        if (!infos2) return; // server went away mid-claim: next request finishes the job
+        slot = slot0(infos2) ?? slot;
+        st.depths0 = depthVec(infos2);
       }
-      await restoreInto(sid, "attribution", model, target);
+      const m = manifest.sessions.get(sid); // swapOut/claim bookkeeping may have dropped it
+      if (m && m.nSaved > 0 && m.modelID === model.modelID) {
+        if (slot.is_processing) {
+          // someone is still generating in the slot (our save above was server-deferred; the
+          // generation ending made the slot theirs-to-keep momentarily): route natively this turn
+          log("debug", "slot busy; restore skipped, routing natively", { session: short(sid), slot: nPrompt(slot), dump: m.nSaved });
+        } else if (nPrompt(slot) < m.nSaved) {
+          await restoreInto(sid, "claim", model, slot.id); // empty (restart/wave) or foreign/shallower content: put our KV back
+        } // else the slot is warm with our dump depth: nothing to do
+      }
+      holder = sid;
     });
   } catch (e) {
     log("warn", "model.request hook error", { error: String(e) });
@@ -581,38 +606,11 @@ async function onIdle(input: unknown): Promise<void> {
   busySessions.delete(sid); // turn over (also for children: before any guard)
   try {
     await serialize(async () => {
-      const st = sessOf.get(sid);
-      if (compacting.has(sid) || !st?.depths0 || (await isChild(sid))) {
+      if (!sessOf.get(sid)?.depths0 || compacting.has(sid) || holder !== sid) {
         log("debug", "idle ignored", { session: short(sid), holder: holder ? short(holder) : null });
-        return; // not a managed primary session (subagent/aux) or slot never attributed
+        return; // unmanaged / mid-compaction / slot already claimed by another session (our KV parked at the swap)
       }
-      const model = lastModel.get(sid);
-      if (!model) return;
-      const infos = await slots.list(model.modelID);
-      const m = manifest.sessions.get(sid);
-      const cur = learnSlot(infos, sid, st, m?.nSaved ?? 0);
-      if (cur) st.slot = cur.id;
-      if (cur?.is_processing) return; // still generating; next idle/swap will catch it
-      if (m && cur && nPrompt(cur) === m.nSaved && nPrompt(cur) > 0 && fs.existsSync(path.join(CFG.dumpDir, m.file))) {
-        st.strike = false;
-        return; // fresh (depth 0 is never "fresh": an empty dump protects nothing, let the rebuild happen)
-      }
-      if (m && cur && nPrompt(cur) === 0) {
-        log("info", "idle save skipped; slot empty (llama restarted?) — keeping the deeper dump", { session: short(sid), dump: m.nSaved });
-        return; // never overwrite a good dump with nothing; the request path restores it
-      }
-      if (m && (!cur || nPrompt(cur) < m.nSaved)) {
-        if (cur && m.nSaved - nPrompt(cur) >= CFG.shrinkDrop) manifest.drop(sid, "context shrank (compaction?)"); // rebuild the dump at the new depth right now
-        else {
-          log("info", "idle save skipped; slot behind its dump", { session: short(sid), slot: nPrompt(cur), dump: m.nSaved });
-          return; // small deficit: transient foreign/partial content — do not poison the dump
-        }
-      }
-      if (st.slot === undefined) {
-        log("warn", "idle save skipped; slot unattributed", { session: short(sid) });
-        return; // never blind-save some stranger's slot into our dump
-      }
-      await snapshot(sid, "idle", model, st.slot);
+      await capture(sid, "idle");
     });
   } catch (e) {
     log("warn", "idle hook error", { error: String(e) });
@@ -626,7 +624,7 @@ async function onCompaction(input: unknown): Promise<void> {
   try {
     await serialize(async () => {
       // The compaction hook fires at summary-request assembly, BEFORE the kind=compaction
-      // model.request — so it retires the dump earlier than the structural detector can.
+      // model.request — so it retires the dump earlier than any structural check could.
       compacting.add(sid);
       manifest.drop(sid, "compaction"); // transcript is being rewritten; the dump cannot come back
     });
@@ -634,11 +632,6 @@ async function onCompaction(input: unknown): Promise<void> {
     log("warn", "compaction hook error", { error: String(e) });
   }
 }
-
-// session lifecycle events: deleted => drop the dump; interrupted/failed => capture it.
-// The idle hook deliberately does not run after interruption or failure, so without this the
-// dump would stay one turn stale — still a valid prefix, but a crash right after an interrupt
-// would re-prefill the partial turn.
 
 // ===================== src/70-events.ts =====================
 // Sessions with a turn in flight. Truth = our own hooks: primary model.request => add,
@@ -673,22 +666,11 @@ function startEventLoop(ctx: { event: { subscribe: (o?: { types?: string[] }) =>
             });
             continue;
           }
-          // interrupted/failed: the slot is idle or truncating; a save POST is server-deferred to the
-          // truncation boundary, so it captures the exact post-interrupt KV. Guards as on idle:
-          // never overwrite a dump with fresher slot-less content, never touch foreign attribution.
+          // interrupted/failed: the slot is idle or truncating; a save POST is server-deferred to
+          // the truncation boundary, so it captures the exact post-interrupt KV. capture() holds
+          // every guard (holder-only, fresh, wiped-slot, shrink) — same discipline as on idle.
           await serialize(async () => {
-            const st = sessOf.get(sid);
-            if (compacting.has(sid) || !st?.depths0 || (await isChild(sid))) return;
-            const model = lastModel.get(sid);
-            if (!model) return;
-            const infos = await slots.list(model.modelID);
-            const m = manifest.sessions.get(sid);
-            const cur = learnSlot(infos, sid, st, m?.nSaved ?? 0);
-            if (cur) st.slot = cur.id;
-            if (m && cur && nPrompt(cur) === m.nSaved && nPrompt(cur) > 0 && fs.existsSync(path.join(CFG.dumpDir, m.file))) return; // fresh
-            if (m && (!cur || nPrompt(cur) < m.nSaved)) return; // slot shallower than dump (or unknown): keep the dump
-            if (st.slot === undefined) return; // never blind-save an unattributed slot
-            await snapshot(sid, type === "session.execution.failed" ? "failed" : "interrupt", model, st.slot);
+            await capture(sid, type === "session.execution.failed" ? "failed" : "interrupt");
           });
         } catch (e) {
           log("warn", `event ${type} handling failed`, { error: String(e) });
@@ -785,21 +767,10 @@ function queueLoad(): void {
   }
 }
 
-// snapshot every attributed non-child session before unloading (fresh pre-park preferred)
+// Park the holder before unload (single-slot regime): its KV is the only one living in the slot,
+// every other session's KV is already on disk from its swap-out. capture() holds the guards.
 async function waveSnapshotLive(): Promise<void> {
-  for (const [sid, st] of sessOf) {
-    if (!st.depths0 || st.slot === undefined || compacting.has(sid)) continue;
-    const model = lastModel.get(sid);
-    if (!model) continue;
-    const infos = await slots.list(model.modelID);
-    const m = manifest.sessions.get(sid);
-    const cur = learnSlot(infos, sid, st, m?.nSaved ?? 0);
-    if (cur) st.slot = cur.id;
-    else continue;
-    if (m && m.nSaved > 0 && nPrompt(cur) === m.nSaved && fs.existsSync(path.join(CFG.dumpDir, m.file))) continue; // fresh
-    if (nPrompt(cur) === 0) continue; // slot empty: keep the deeper dump
-    await snapshot(sid, "wave", model, st.slot);
-  }
+  if (holder) await capture(holder, "wave");
 }
 
 // Death-pet ledger: a wave lives exactly as long as this OpenCode process.
@@ -1245,26 +1216,10 @@ export default {
         for (const c of [...waveChildren]) c.kill();
         waveHoldDone?.();
         try {
+          // single-slot: the holder's KV is the only one in the slot; capture() holds every guard
+          // (fresh/wiped/busy/shrink). Other sessions are already parked in their dumps.
           await serialize(async () => {
-            const sid = holder;
-            if (!sid || compacting.has(sid)) return;
-            const st = sessOf.get(sid);
-            if (!st?.depths0) return;
-            const model = lastModel.get(sid);
-            if (!model) return;
-            const infos = await slots.list(model.modelID);
-            const m = manifest.sessions.get(sid);
-            const cur = learnSlot(infos, sid, st, m?.nSaved ?? 0);
-            if (cur) st.slot = cur.id;
-            if (m && cur && nPrompt(cur) === m.nSaved && nPrompt(cur) > 0 && fs.existsSync(path.join(CFG.dumpDir, m.file))) return; // fresh
-            if (cur?.is_processing) return;
-            if (m && cur && nPrompt(cur) === 0) return; // slot wiped (llama restarted mid-shutdown): keep the deeper dump
-            if (m && (!cur || nPrompt(cur) < m.nSaved)) {
-              if (cur && m.nSaved - nPrompt(cur) >= CFG.shrinkDrop) manifest.drop(sid, "context shrank (compaction?)"); // rebuild at the new depth
-              else return; // small deficit: transient foreign content — keep the newer dump
-            }
-            if (st.slot === undefined) return; // never blind-save an unattributed slot
-            await snapshot(sid, "exit", model, st.slot);
+            if (holder) await capture(holder, "exit");
           });
         } finally {
           for (const r of regs) {
